@@ -76,8 +76,11 @@ def release_if_down(inp):
 
 
 def release_all():
-    """The action and every scenario step, whichever tab ran."""
-    for inp in [cfg["action"]] + [step["input"] for step in cfg["steps"]]:
+    """What the open tab's macro sends: the tab that ran, since the tabs lock
+    while running and the config is saved on every change."""
+    inputs = ([step["input"] for step in cfg["steps"]] if cfg["advanced"]
+              else [cfg["action"]])
+    for inp in inputs:
         release_if_down(inp)
 
 
@@ -263,12 +266,12 @@ def wait_while_active(seconds):
         time.sleep(0.01)
 
 
-def next_gap(interval, rand, jitter):
-    """Wait after a press, drawn within ±jitter % when Anti-detection (rand)
-    is on: a perfectly regular rhythm is easy for anti-cheat to spot. The draw
-    spreads the gap, not the whole interval, so it never goes below zero."""
+def next_gap(wait, rand, jitter):
+    """The wait after a release, drawn within ±jitter % when Anti-detection
+    (rand) is on: a perfectly regular rhythm is easy for anti-cheat to spot.
+    jitter < 100, so it never goes below zero."""
     spread = jitter / 100 if rand else 0
-    return (interval - PRESS_TIME) * random.uniform(1 - spread, 1 + spread)
+    return wait * random.uniform(1 - spread, 1 + spread)
 
 
 def press(inp, seconds):
@@ -289,11 +292,13 @@ def worker():
                     break
                 press(step["input"], PRESS_TIME)
                 wait_while_active(next_gap(step["wait"], cfg["steps_random"],
-                                           cfg["steps_jitter"]))
+                                           cfg["steps_jitter"]))  # after the release
         else:
             # Snapshot: changing the action mid-run must still release the old one.
             press(cfg["action"], float("inf") if cfg["hold"] else PRESS_TIME)
-            wait_while_active(next_gap(cfg["interval"], cfg["random"], cfg["jitter"]))
+            # interval is press to press
+            wait_while_active(next_gap(cfg["interval"] - PRESS_TIME, cfg["random"],
+                                       cfg["jitter"]))
 
 
 _worker = threading.Thread(target=worker, daemon=True)
@@ -490,8 +495,7 @@ class Ui:
         self.tabs.add(simple, text="Simple")
         self.tabs.add(advanced, text="Advanced")
         self.tabs.select(int(cfg["advanced"]))
-        self.tabs.bind("<<NotebookTabChanged>>", lambda _: cfg.update(
-            advanced=self.tabs.index("current") == 1))
+        self.tabs.bind("<<NotebookTabChanged>>", self.on_tab)
         self.build_simple(simple)
         self.build_advanced(advanced)
 
@@ -574,7 +578,8 @@ class Ui:
         self.rows = ttk.Frame(tab)
         self.rows.pack(anchor="w")
         self.build_steps()  # now, so the window is measured with them
-        self.add = ttk.Button(tab, text="+ Add step", command=add_step)
+        self.add = ttk.Button(tab, text="+ Add step",
+                              command=lambda: self.edit(add_step))
         self.add.pack(anchor="w", pady=(4, 0))
         self.steps_jitter = self.jitter_row(tab, "steps_random", "steps_jitter")
 
@@ -591,10 +596,26 @@ class Ui:
         cap = self.keycap(row, lambda: start_capture(i), (150, 40))
         cap.pack(side="left")
         self.label(row, "then wait", padx=(12, 0))
-        self.seconds(row, step["wait"], lambda v: set_step(i, "wait", v))
-        remove = ttk.Button(row, text="✕", width=2, command=lambda: remove_step(i))
+        spin, _ = self.seconds(row, step["wait"], lambda v: set_step(i, "wait", v))
+        remove = ttk.Button(row, text="✕", width=2,
+                            command=lambda: self.edit(remove_step, i))
         remove.pack(side="left", padx=(10, 0))
-        return cap, remove
+        return cap, spin, remove
+
+    def edit(self, change, *args):
+        """Add or remove, then rebuild right away: a row left until the next
+        refresh would point at the wrong step, or past the end."""
+        change(*args)
+        if len(cfg["steps"]) != len(self.steps):
+            self.build_steps()
+            self.refresh_advanced()
+
+    def on_tab(self, _):
+        # The tab lock shows up to one refresh late: refuse the switch here.
+        if active:
+            self.tabs.select(int(cfg["advanced"]))
+        else:
+            cfg["advanced"] = self.tabs.index("current") == 1
 
     # ── refreshing ──
     def changed(self, group, state):
@@ -643,13 +664,14 @@ class Ui:
 
     def refresh_advanced(self):
         steps = cfg["steps"]
-        if len(steps) != len(self.steps):
+        if len(steps) != len(self.steps):  # loaded or changed elsewhere
             self.build_steps()
-        for i, (cap, _) in enumerate(self.steps):
-            cap.show(*self.cap_view(i, steps[i]["input"], "Press a key…"))
+        for i, (cap, _, _) in enumerate(self.steps):
+            cap.show(*self.cap_view(i, steps[i]["input"], "Key or button…"))
         free = editable()
         if self.changed("advanced", (active, free, len(steps), cfg["steps_random"])):
-            for _, remove in self.steps:
+            for _, spin, remove in self.steps:
+                set_enabled(self.pal, not active, (spin,))
                 set_enabled(self.pal, free and len(steps) > 1, (remove,))
             set_enabled(self.pal, free and len(steps) < MAX_STEPS, (self.add,))
             check, jitter, labels = self.steps_jitter

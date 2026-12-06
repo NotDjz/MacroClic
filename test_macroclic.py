@@ -70,13 +70,13 @@ assert m.parse_jitter("50") == 50 and m.parse_jitter("12.6") == 13
 assert m.parse_jitter("0") == 1 and m.parse_jitter("500") == m.MAX_JITTER
 assert m.parse_jitter("inf") is None and m.parse_jitter("abc") is None
 
-# Anti-detection spreads the gap after each press evenly, never below zero.
-gap = 1.0 - m.PRESS_TIME
-assert m.next_gap(1.0, False, 50) == gap
-waits = [m.next_gap(1.0, True, 50) for _ in range(1000)]
+# Anti-detection spreads each wait evenly, never below zero.
+gap = 0.96
+assert m.next_gap(gap, False, 50) == gap
+waits = [m.next_gap(gap, True, 50) for _ in range(1000)]
 assert all(gap * 0.5 <= w <= gap * 1.5 for w in waits)
 assert min(waits) < gap * 0.6 and max(waits) > gap * 1.4
-assert min(m.next_gap(m.MIN_INTERVAL, True, m.MAX_JITTER) for _ in range(1000)) > 0
+assert min(m.next_gap(0.01, True, m.MAX_JITTER) for _ in range(1000)) > 0
 
 # Scenario steps from disk: 1..MAX_STEPS valid actions with a number wait.
 space, left, a = m.key_input(0x20, 0x39, False), m.mouse_input("left"), m.key_input(0x41, 0x1E, False)
@@ -173,14 +173,14 @@ m.cfg.update(advanced=True, steps_random=False,
 sent, waits = run_worker(6)
 assert sent == [(space["id"], False), (space["id"], True), (a["id"], False), (a["id"], True),
                 (space["id"], False), (space["id"], True)]
-assert waits == [P, 0.5 - P, P, 1.0 - P, P, 0.5 - P]
+assert waits == [P, 0.5, P, 1.0, P, 0.5]
 # Stopped mid-scenario: no further step is pressed.
 assert run_worker(2)[0] == [(space["id"], False), (space["id"], True)]
 # Its own anti-detection, independent of the Simple tab's.
 m.cfg.update(random=False, steps_random=True, steps_jitter=50)
 assert len(set(run_worker(40)[1][1::4])) > 1
 m.cfg.update(random=True, steps_random=False)
-assert set(run_worker(40)[1][1::4]) == {0.5 - P}
+assert set(run_worker(40)[1][1::4]) == {0.5}
 # Simple tab: the single action at its interval.
 m.cfg.update(advanced=False, action=left, hold=False, interval=1.0, random=False)
 sent, waits = run_worker(4)
@@ -190,9 +190,12 @@ sent, waits = run_worker(1)
 assert sent == [(left["id"], False), (left["id"], True)] and waits == [float("inf"), 1.0 - P]
 m.cfg["hold"] = False
 
-# Everything the macro may send is released, whichever tab ran.
+# Only what the open tab's macro sends is released: a stray UP of an input
+# the user holds (right, side buttons) opens menus or navigates back.
 released = []
 real_release, m.release_if_down = m.release_if_down, lambda inp: released.append(inp["id"])
+m.release_all()
+m.cfg["advanced"] = True
 m.release_all()
 m.release_if_down = real_release
 assert released == [left["id"], space["id"], a["id"]]
@@ -248,23 +251,33 @@ with tempfile.TemporaryDirectory() as tmp:
     root.update_idletasks()
     assert ui.trigger.width == ui.tabs.winfo_reqwidth()
     assert ui.steps[0][0].height == round(40 * ui.scale) < ui.trigger.height
-    assert disabled(ui.steps[0][1]) and not disabled(ui.add)  # 1 step: can't remove
+    assert disabled(ui.steps[0][2]) and not disabled(ui.add)  # 1 step: can't remove
     assert disabled(ui.steps_jitter[1])  # Anti-detection off: no ±%
-    m.add_step()
+    ui.add.invoke()
+    assert len(ui.steps) == 2  # before any refresh
+    ui.add.invoke()
     m.cfg["steps_random"] = True
     ui.refresh()
-    assert len(ui.steps) == 2 and not disabled(ui.steps[0][1])
+    ui.steps[2][2].invoke()
+    assert len(ui.steps) == len(m.cfg["steps"]) == 2
+    assert not disabled(ui.steps[0][2])
     assert not disabled(ui.steps_jitter[1])
     m.capture = 1
     ui.refresh()
-    assert ui.steps[1][0].view == ("Press a key…", True, True) and disabled(ui.add)
+    assert ui.steps[1][0].view == ("Key or button…", True, True) and disabled(ui.add)
     assert ui.band.cget("text").startswith("Press the key or mouse button for step 2")
     m.capture, m.active = None, True
     ui.refresh()
     assert ui.tabs.tab(0, "state") == "disabled" and ui.tabs.tab(1, "state") == "normal"
-    assert disabled(ui.add) and disabled(ui.steps[1][1]) and disabled(ui.steps_jitter[0])
+    assert disabled(ui.add) and disabled(ui.steps[1][2]) and disabled(ui.steps_jitter[0])
+    assert disabled(ui.steps[1][1])  # waits locked too
     assert ui.steps[0][0].view == ("Space", False, False)
     assert ui.band.cget("bg") == ui.pal["accent"]
+    ui.tabs.tab(0, state="normal")  # as just after the trigger, before a refresh
+    ui.tabs.select(0)
+    root.update()
+    assert ui.tabs.index("current") == 1 and m.cfg["advanced"] is True
+    ui.shown.pop("tabs")
     for _ in range(m.MAX_STEPS):
         m.active = False
         m.add_step()
