@@ -71,14 +71,95 @@ assert m.parse_jitter("0") == 1 and m.parse_jitter("500") == m.MAX_JITTER
 assert m.parse_jitter("inf") is None and m.parse_jitter("abc") is None
 
 # Anti-detection spreads the gap after each press evenly, never below zero.
-m.cfg.update(interval=1.0, random=False, jitter=50)
 gap = 1.0 - m.PRESS_TIME
-assert m.next_gap() == gap
-m.cfg["random"] = True
-waits = [m.next_gap() for _ in range(1000)]
+assert m.next_gap(1.0, False, 50) == gap
+waits = [m.next_gap(1.0, True, 50) for _ in range(1000)]
 assert all(gap * 0.5 <= w <= gap * 1.5 for w in waits)
 assert min(waits) < gap * 0.6 and max(waits) > gap * 1.4
-m.cfg.update(interval=m.MIN_INTERVAL, jitter=m.MAX_JITTER)
-assert min(m.next_gap() for _ in range(1000)) > 0
+assert min(m.next_gap(m.MIN_INTERVAL, True, m.MAX_JITTER) for _ in range(1000)) > 0
+
+# Scenario steps from disk: 1..MAX_STEPS valid actions with a number wait.
+space, left, a = m.key_input(0x20, 0x39, False), m.mouse_input("left"), m.key_input(0x41, 0x1E, False)
+good = [{"input": {**space, "name": "Espace"}, "wait": "0,5"}, {"input": left, "wait": 99999}]
+assert m.parse_steps(good) == [{"input": space, "wait": 0.5},
+                               {"input": left, "wait": m.MAX_INTERVAL}]
+assert m.parse_steps([good[0]] * m.MAX_STEPS) is not None
+assert m.parse_steps([good[0]] * (m.MAX_STEPS + 1)) is None
+assert m.parse_steps([]) is None and m.parse_steps(None) is None
+assert m.parse_steps({"input": space, "wait": 1}) is None and m.parse_steps(["x"]) is None
+assert m.parse_steps([{"input": {"id": "mouse:nope"}, "wait": 1}]) is None
+assert m.parse_steps([{"input": space, "wait": "abc"}]) is None
+assert m.parse_steps([{"input": space}]) is None
+
+# load_config keeps valid scenario settings, ignores broken ones.
+import json, tempfile
+from pathlib import Path
+saved_path, saved_cfg = m.CONFIG, dict(m.cfg)
+with tempfile.TemporaryDirectory() as tmp:
+    m.CONFIG = Path(tmp) / "config.json"
+    m.CONFIG.write_text(json.dumps({"advanced": True, "steps": good, "steps_random": True,
+                                    "steps_jitter": "30"}), encoding="utf-8")
+    m.load_config()
+    assert m.cfg["advanced"] and m.cfg["steps_random"] and m.cfg["steps_jitter"] == 30
+    assert m.cfg["steps"][0] == {"input": space, "wait": 0.5}
+    m.CONFIG.write_text(json.dumps({"advanced": 1, "steps": [], "steps_jitter": "x"}),
+                        encoding="utf-8")
+    m.cfg.update(saved_cfg)
+    m.load_config()
+    assert m.cfg == saved_cfg
+m.CONFIG = saved_path
+
+# Capturing a step replaces that step's input (left click allowed), swallows
+# the UP, and replaces the list instead of mutating it.
+m.cfg["steps"] = before = [{"input": space, "wait": 0.5}, {"input": left, "wait": 1.0}]
+m.handle("key:65:0", False, never)  # still down from "Other inputs pass through"
+m.capture = 1
+assert m.handle("key:65:0", True, lambda: a)
+assert m.capture is None and m.cfg["steps"] == [before[0], {"input": a, "wait": 1.0}]
+assert before[1]["input"] is left
+assert m.handle("key:65:0", False, never)
+m.capture = 0
+assert m.handle("mouse:left", True, lambda: left) and m.cfg["steps"][0]["input"] is left
+assert m.handle("mouse:left", False, never)
+
+
+def run_worker(stop_after):
+    """Run the press loop with send and waits recorded instead of performed."""
+    sent, waits = [], []
+
+    def fake_wait(seconds):
+        waits.append(seconds)
+        if len(waits) == stop_after:
+            m.active, m.stopping = False, True
+
+    real = m.send, m.wait_while_active
+    m.send = lambda inp, up: sent.append((inp["id"], up))
+    m.wait_while_active = fake_wait
+    m.active, m.stopping = True, False
+    try:
+        m.worker()
+    finally:
+        m.send, m.wait_while_active = real
+        m.stopping = False
+    return sent, waits
+
+
+# The scenario presses each step in order, waits its own gap, then loops.
+P = m.PRESS_TIME
+m.cfg.update(advanced=True, steps_random=False,
+             steps=[{"input": space, "wait": 0.5}, {"input": a, "wait": 1.0}])
+sent, waits = run_worker(6)
+assert sent == [(space["id"], False), (space["id"], True), (a["id"], False), (a["id"], True),
+                (space["id"], False), (space["id"], True)]
+assert waits == [P, 0.5 - P, P, 1.0 - P, P, 0.5 - P]
+# Stopped mid-scenario: no further step is pressed.
+assert run_worker(2)[0] == [(space["id"], False), (space["id"], True)]
+# Its own anti-detection, independent of the Simple tab's.
+m.cfg.update(random=False, steps_random=True, steps_jitter=50)
+assert len(set(run_worker(40)[1][1::2])) > 1
+# Simple tab: the single action at its interval.
+m.cfg.update(advanced=False, action=left, hold=False, interval=1.0, random=False)
+sent, waits = run_worker(4)
+assert sent == [(left["id"], False), (left["id"], True)] * 2 and waits == [P, 1.0 - P] * 2
 
 print("ok")

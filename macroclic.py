@@ -24,6 +24,7 @@ APP = "MacroClic"
 PRESS_TIME = 0.04          # how long a repeated press stays down (seconds)
 MIN_INTERVAL, MAX_INTERVAL = 0.05, 3600
 MAX_JITTER = 90            # percent; at 100 a wait could shrink to nothing
+MAX_STEPS = 8              # scenario steps; more wouldn't fit on screen
 CONFIG = Path(os.environ.get("APPDATA", ".")) / APP / "config.json"
 
 MOUSE_NAMES = {"left": "Left click", "right": "Right click",
@@ -74,6 +75,12 @@ def release_if_down(inp):
         send(inp, True)
 
 
+def release_all():
+    """The action and every scenario step, whichever tab ran."""
+    for inp in [cfg["action"]] + [step["input"] for step in cfg["steps"]]:
+        release_if_down(inp)
+
+
 def send(inp, up):
     kind, _, value = inp["id"].partition(":")
     if kind == "mouse":
@@ -118,9 +125,30 @@ def parse_jitter(value):
     return None if value is None else round(value)
 
 
+def parse_steps(value):
+    """Scenario steps from disk, names rebuilt, or None if anything is off."""
+    if not (isinstance(value, list) and 1 <= len(value) <= MAX_STEPS):
+        return None
+    steps = []
+    for step in value:
+        if not (isinstance(step, dict) and valid(step.get("input"), "action")):
+            return None
+        wait = parse_interval(step.get("wait"))
+        if wait is None:
+            return None
+        steps.append({"input": renamed(step["input"]), "wait": wait})
+    return steps
+
+
 # ─── Settings ─────────────────────────────────────────────────────────────────
 cfg = {"trigger": mouse_input("x1"), "action": mouse_input("left"),
-       "interval": 0.2, "hold": False, "random": False, "jitter": 50}
+       "interval": 0.2, "hold": False, "random": False, "jitter": 50,
+       # Advanced tab: one scenario, each step a brief press then a wait.
+       "advanced": False,
+       "steps": [{"input": key_input(0x20, 0x39, False), "wait": 0.5},
+                 {"input": mouse_input("left"), "wait": 1.0}],
+       "steps_random": False, "steps_jitter": 50}
+steps_lock = threading.Lock()  # steps are replaced by the hook and Tk threads
 
 
 def load_config():
@@ -133,12 +161,24 @@ def load_config():
     for k in ("trigger", "action"):
         if valid(saved.get(k), k):
             cfg[k] = renamed(saved[k])
-    for k, parse in (("interval", parse_interval), ("jitter", parse_jitter)):
+    for k, parse in (("interval", parse_interval), ("jitter", parse_jitter),
+                     ("steps_jitter", parse_jitter), ("steps", parse_steps)):
         if (value := parse(saved.get(k))) is not None:
             cfg[k] = value
-    for k in ("hold", "random"):
+    for k in ("hold", "random", "advanced", "steps_random"):
         if isinstance(saved.get(k), bool):
             cfg[k] = saved[k]
+
+
+def edit_steps(change):
+    """Replace cfg["steps"] with change(steps), never mutate it: the refresh
+    diff relies on that, and the hook and Tk threads both edit it."""
+    with steps_lock:
+        cfg["steps"] = change(cfg["steps"])
+
+
+def set_step(i, key, value):
+    edit_steps(lambda s: s[:i] + [{**s[i], key: value}] + s[i + 1:])
 
 
 def save_config():
@@ -152,7 +192,7 @@ def save_config():
 # ─── Hooks ────────────────────────────────────────────────────────────────────
 active = False
 stopping = False
-capture = None     # "trigger" | "action" while waiting for a press
+capture = None     # "trigger" | "action" | step index, waiting for a press
 held = set()       # physical inputs currently down: tells auto-repeats apart
 swallowed = set()  # ids whose DOWN we swallowed: swallow repeats and the UP
 hook_error = None
@@ -171,14 +211,18 @@ def handle(inp_id, down, make):
     # its DOWN reached the system, so its UP must too.
     if not down or repeat:
         return False
-    if capture:
+    if capture is not None:  # step 0 is a capture too
         if inp_id == ESCAPE:
             capture = None
         else:
             inp = make()
-            if not valid(inp, capture):
+            if not valid(inp, "trigger" if capture == "trigger" else "action"):
                 return False
-            cfg[capture], capture = inp, None
+            if isinstance(capture, int):
+                set_step(capture, "input", inp)
+            else:
+                cfg[capture] = inp
+            capture = None
     elif inp_id == cfg["trigger"]["id"]:
         active = not active
     else:
@@ -212,27 +256,37 @@ def wait_while_active(seconds):
         time.sleep(0.01)
 
 
-def next_gap():
-    """Wait after a repeated press, drawn within ±jitter % when Anti-detection
+def next_gap(interval, rand, jitter):
+    """Wait after a press, drawn within ±jitter % when Anti-detection (rand)
     is on: a perfectly regular rhythm is easy for anti-cheat to spot. The draw
     spreads the gap, not the whole interval, so it never goes below zero."""
-    spread = cfg["jitter"] / 100 if cfg["random"] else 0
-    return (cfg["interval"] - PRESS_TIME) * random.uniform(1 - spread, 1 + spread)
+    spread = jitter / 100 if rand else 0
+    return (interval - PRESS_TIME) * random.uniform(1 - spread, 1 + spread)
+
+
+def press(inp, seconds):
+    try:
+        send(inp, False)
+        wait_while_active(seconds)
+    finally:
+        send(inp, True)  # never leave it stuck down
 
 
 def worker():
     while not stopping:
         if not active:
             time.sleep(0.02)
-            continue
-        # Snapshot: changing the action mid-run must still release the old one.
-        inp = cfg["action"]
-        try:
-            send(inp, False)
-            wait_while_active(float("inf") if cfg["hold"] else PRESS_TIME)
-        finally:
-            send(inp, True)  # never leave it stuck down
-        wait_while_active(next_gap())
+        elif cfg["advanced"]:
+            for step in cfg["steps"]:  # snapshot: edits apply from the next round
+                if not active or stopping:
+                    break
+                press(step["input"], PRESS_TIME)
+                wait_while_active(next_gap(step["wait"], cfg["steps_random"],
+                                           cfg["steps_jitter"]))
+        else:
+            # Snapshot: changing the action mid-run must still release the old one.
+            press(cfg["action"], float("inf") if cfg["hold"] else PRESS_TIME)
+            wait_while_active(next_gap(cfg["interval"], cfg["random"], cfg["jitter"]))
 
 
 _worker = threading.Thread(target=worker, daemon=True)
@@ -243,7 +297,7 @@ def shutdown():
     global active, stopping
     active, stopping = False, True
     _worker.join(timeout=1.0)
-    release_if_down(cfg["action"])
+    release_all()
     winput.stop_hooks()
     if _hooks.is_alive():
         _hooks.join(timeout=1.0)
@@ -486,7 +540,7 @@ def main():
     load_config()
     # Clean up after a previous run killed mid-press (Task Manager, crash).
     winput.release_stuck_mouse()
-    release_if_down(cfg["action"])
+    release_all()
     winput.enable_dpi_awareness()
 
     _hooks.start()
