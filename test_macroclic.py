@@ -142,20 +142,21 @@ m.capture = 0
 assert m.handle("mouse:left", True, lambda: left) and m.cfg["steps"][0]["input"] is left
 assert m.handle("mouse:left", False, never)
 
-# A step can't be the trigger, nor the trigger a step: the scenario would
-# send the trigger. The press goes through and the capture keeps waiting.
+# A step can't take the trigger: the press is swallowed (a stray side button
+# would navigate back) and the capture keeps waiting.
 m.cfg["trigger"] = f6 = m.key_input(0x75, 0x40, False)
 m.capture = 1
-assert not m.handle(f6["id"], True, lambda: f6) and m.capture == 1
-assert not m.handle(f6["id"], False, never)
-m.capture = "trigger"
-assert not m.handle("key:65:0", True, lambda: a) and m.capture == "trigger"  # step 2 is A
-assert not m.handle("key:65:0", False, never)
-m.capture = None
-assert m.cfg["trigger"] is f6 and m.cfg["steps"][1]["input"] is a
+assert m.handle(f6["id"], True, lambda: f6) and m.capture == 1
+assert m.handle(f6["id"], False, never) and m.cfg["steps"][1]["input"] is a
 m.capture = "action"  # the Simple action isn't concerned
 assert m.handle(f6["id"], True, lambda: f6) and m.cfg["action"] is f6
 assert m.handle(f6["id"], False, never)
+# The trigger may take a step's key, so Simple users keep every key: the
+# worker then skips that step (below).
+m.capture = "trigger"
+assert m.handle("key:65:0", True, lambda: a) and m.cfg["trigger"] is a
+assert m.handle("key:65:0", False, never)
+m.capture, m.cfg["trigger"] = None, f6
 
 
 def run_worker(stop_after):
@@ -192,6 +193,13 @@ assert sent == [(space["id"], False), (space["id"], True), (a["id"], False), (a[
 assert waits == [P, 0.5, P, 1.0, P, 0.5]
 # Stopped mid-scenario: no further step is pressed.
 assert run_worker(2)[0] == [(space["id"], False), (space["id"], True)]
+# A step equal to the trigger is never sent; its wait is kept, so a scenario
+# made only of skipped steps can't spin.
+m.cfg["trigger"] = a
+sent, waits = run_worker(5)
+assert sent == [(space["id"], False), (space["id"], True)] * 2
+assert waits == [P, 0.5, 1.0, P, 0.5]
+m.cfg["trigger"] = f6
 # Its own anti-detection, independent of the Simple tab's.
 m.cfg.update(random=False, steps_random=True, steps_jitter=50)
 assert len(set(run_worker(40)[1][1::4])) > 1
@@ -270,6 +278,19 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ui.steps[0][0].height == round(40 * ui.scale) < ui.trigger.height
     assert disabled(ui.steps[0][2]) and not disabled(ui.add)  # 1 step: can't remove
     assert disabled(ui.steps_jitter[1])  # Anti-detection off: no ±%
+    m.cfg["trigger"] = space
+    ui.refresh()
+    assert ui.steps[0][0].view == ("Space (skipped)", False, True)
+    # A long label shrinks to fit its keycap instead of overflowing it.
+    x2 = m.mouse_input("x2")
+    m.cfg.update(trigger=x2, steps=[{"input": x2, "wait": 0.5}])
+    ui.refresh()
+    cap = ui.steps[0][0]
+    drawn = m.font.Font(font=cap.itemcget(cap.find_all()[-1], "font"))
+    assert drawn.measure("Mouse button 5 (skipped)") <= cap.width - 2 * round(8 * ui.scale)
+    assert 9 <= drawn.actual("size") < ui.key_font[1]  # still readable
+    m.cfg.update(trigger=m.mouse_input("x1"), steps=[{"input": space, "wait": 0.5}])
+    ui.refresh()
     ui.add.invoke()
     assert len(ui.steps) == 2  # before any refresh
     ui.add.invoke()
@@ -302,8 +323,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert ui.tabs.tab(0, "state") == "normal" and disabled(ui.add)
     assert len(ui.steps) == m.MAX_STEPS
     # Fits a 1080p screen at 150 %: 720 logical px, minus taskbar and title bar.
+    # shortcut: measured with Windows 11 fonts; CI's Windows Server image lacks
+    # them, so the check only runs where they exist.
     root.update_idletasks()
-    assert root.winfo_reqheight() / ui.scale <= 720 - 48 - 31
+    if "Segoe UI Variable Text" in m.font.families():
+        assert root.winfo_reqheight() / ui.scale <= 720 - 48 - 31
     # Simple tab: Hold has no interval or jitter; mode buttons lock while running.
     ui.tabs.select(0)
     root.update()

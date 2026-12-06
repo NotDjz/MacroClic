@@ -231,10 +231,11 @@ def take_capture(inp_id, make):
     global capture
     if inp_id != ESCAPE:
         inp = make()
-        if (not valid(inp, "trigger" if capture == "trigger" else "action")
-                or clashes(inp)):
+        if not valid(inp, "trigger" if capture == "trigger" else "action"):
             return False
         if isinstance(capture, int):
+            if is_trigger(inp):
+                return True  # swallowed, not bound: keep waiting
             set_step(capture, "input", inp)
         else:
             cfg[capture] = inp
@@ -242,11 +243,10 @@ def take_capture(inp_id, make):
     return True
 
 
-def clashes(inp):
-    """A step equal to the trigger: the scenario would send the trigger."""
-    if capture == "trigger":
-        return any(step["input"]["id"] == inp["id"] for step in cfg["steps"])
-    return isinstance(capture, int) and inp["id"] == cfg["trigger"]["id"]
+def is_trigger(inp):
+    """A step equal to the trigger is never sent: the game would get the
+    trigger key. The trigger may still take a step's key later."""
+    return inp["id"] == cfg["trigger"]["id"]
 
 
 def on_mouse(button, down):
@@ -298,7 +298,8 @@ def worker():
             for step in cfg["steps"]:  # snapshot: edits apply from the next round
                 if not active or stopping:
                     break
-                press(step["input"], PRESS_TIME)
+                if not is_trigger(step["input"]):  # skipped, wait kept
+                    press(step["input"], PRESS_TIME)
                 wait_while_active(next_gap(step["wait"], cfg["steps_random"],
                                            cfg["steps_jitter"]))  # after the release
         else:
@@ -409,7 +410,14 @@ class Keycap(tk.Canvas):
         color = (p["on_accent"] if capturing
                  else p["fg"] if enabled else p["dim"])
         self.create_text(w / 2, (h - lip) / 2, text=text, fill=color,
-                         font=self.font)
+                         font=self._fit(text, w - 2 * round(8 * s)))
+
+    def _fit(self, text, width):
+        """The key font, smaller if the text would overflow the keycap."""
+        family, size = self.font
+        while size > 8 and font.Font(family=family, size=size).measure(text) > width:
+            size -= 1
+        return family, size
 
 
 def start_capture(role):
@@ -441,7 +449,7 @@ def status():
         return "error", f"Trigger unavailable: {hook_error}"
     if capture == "trigger":
         return "prompt", ("Press the key or mouse button that will start the "
-                          "macro (not left click or a step). Esc to cancel.")
+                          "macro (not left click). Esc to cancel.")
     if capture == "action":
         return "prompt", ("Press the key or mouse button the macro should "
                           "send. Esc to cancel.")
@@ -601,7 +609,7 @@ class Ui:
         row = ttk.Frame(self.rows)
         row.pack(anchor="w", pady=(0, 8))
         self.label(row, f"{i + 1}.", width=2, padx=(0, 4))
-        cap = self.keycap(row, lambda: start_capture(i), (150, 40))
+        cap = self.keycap(row, lambda: start_capture(i), (160, 40))
         cap.pack(side="left")
         self.label(row, "then wait", padx=(12, 0))
         spin, _ = self.seconds(row, step["wait"], lambda v: set_step(i, "wait", v))
@@ -639,7 +647,7 @@ class Ui:
             self.saved = dict(cfg)
             save_config()
         self.root.after(100, self.refresh)
-        self.trigger.show(*self.cap_view("trigger", cfg["trigger"]))
+        self.trigger.show(*self.cap_view("trigger", cfg["trigger"]["name"]))
         kind, text = status()
         if self.changed("band", (kind, text)):
             p = self.pal
@@ -655,13 +663,13 @@ class Ui:
         self.refresh_simple()
         self.refresh_advanced()
 
-    def cap_view(self, role, inp, prompt="Press a key or button…"):
+    def cap_view(self, role, name, prompt="Press a key or button…"):
         if capture == role:
             return prompt, True, not active
-        return inp["name"], False, not active
+        return name, False, not active
 
     def refresh_simple(self):
-        self.action.show(*self.cap_view("action", cfg["action"]))
+        self.action.show(*self.cap_view("action", cfg["action"]["name"]))
         off = active or cfg["hold"]
         if self.changed("simple", (active, off, cfg["random"])):
             spin, every, unit = self.interval
@@ -675,7 +683,9 @@ class Ui:
         if len(steps) != len(self.steps):  # loaded or changed elsewhere
             self.build_steps()
         for i, (cap, _, _) in enumerate(self.steps):
-            cap.show(*self.cap_view(i, steps[i]["input"], "Key or button…"))
+            inp = steps[i]["input"]
+            name = inp["name"] + (" (skipped)" if is_trigger(inp) else "")
+            cap.show(*self.cap_view(i, name, "Key or button…"))
         free = editable()
         if self.changed("advanced", (active, free, len(steps), cfg["steps_random"])):
             for _, spin, remove in self.steps:
