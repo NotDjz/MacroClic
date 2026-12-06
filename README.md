@@ -21,6 +21,8 @@ Windows SmartScreen or your antivirus may warn about it, because the exe is unsi
 3. Choose **Repeat** and set how often to press, in seconds, or **Hold** to keep it held down. In Repeat, tick **Anti-detection** to vary each wait at random by up to the percentage you set, either way: 1 s at 50 % presses about every 0.5 to 1.5 s.
 4. Press your trigger anywhere to start, and press it again to stop.
 
+**Advanced tab: chain several inputs.** The trigger runs whichever tab is open. In **Advanced**, list up to 8 steps: each one is a key or mouse button, pressed briefly, then a wait in seconds before the next step. After the last step the scenario starts over, until you press the trigger again. For example, Space then wait 0.5 s, Left click then wait 1 s: jump, then shoot, every 1.5 s. Click a step's key to change it, ✕ to remove it. This tab has its own **Anti-detection**, applied to every wait. Tabs and steps are locked while it runs.
+
 Press Esc while choosing a key to cancel. Settings are saved in `%APPDATA%\MacroClic\config.json`.
 
 **Games running as administrator:** Windows blocks input from a normal program to an elevated one. Right-click `MacroClic.exe` and choose *Run as administrator*.
