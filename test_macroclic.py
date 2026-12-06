@@ -17,6 +17,7 @@ assert not m.handle("key:65:0", True, never)
 assert not m.handle("mouse:left", True, never)
 
 # Capture takes the next DOWN and swallows its UP; left click can't be a trigger.
+m.cfg["steps"] = [{"input": m.key_input(0x20, 0x39, False), "wait": 0.5}]  # no left click
 m.handle("mouse:left", False, never)
 m.capture = "trigger"
 assert not m.handle("mouse:left", True, lambda: m.mouse_input("left"))
@@ -141,6 +142,21 @@ m.capture = 0
 assert m.handle("mouse:left", True, lambda: left) and m.cfg["steps"][0]["input"] is left
 assert m.handle("mouse:left", False, never)
 
+# A step can't be the trigger, nor the trigger a step: the scenario would
+# send the trigger. The press goes through and the capture keeps waiting.
+m.cfg["trigger"] = f6 = m.key_input(0x75, 0x40, False)
+m.capture = 1
+assert not m.handle(f6["id"], True, lambda: f6) and m.capture == 1
+assert not m.handle(f6["id"], False, never)
+m.capture = "trigger"
+assert not m.handle("key:65:0", True, lambda: a) and m.capture == "trigger"  # step 2 is A
+assert not m.handle("key:65:0", False, never)
+m.capture = None
+assert m.cfg["trigger"] is f6 and m.cfg["steps"][1]["input"] is a
+m.capture = "action"  # the Simple action isn't concerned
+assert m.handle(f6["id"], True, lambda: f6) and m.cfg["action"] is f6
+assert m.handle(f6["id"], False, never)
+
 
 def run_worker(stop_after):
     """Run the press loop with send and waits recorded instead of performed."""
@@ -230,7 +246,8 @@ assert m.status() == ("running", "Macro running. Mouse button 4 to stop.")
 m.cfg["advanced"] = True
 assert m.status() == ("running", "Scenario running. Mouse button 4 to stop.")
 m.active, m.capture = False, 2
-assert m.status() == ("prompt", "Press the key or mouse button for step 3. Esc to cancel.")
+assert m.status() == ("prompt", "Press the key or mouse button for step 3 (not the "
+                                "trigger). Esc to cancel.")
 m.capture = "action"
 assert m.status()[0] == "prompt" and "should send" in m.status()[1]
 m.capture, m.hook_error = None, "access denied"
@@ -284,6 +301,9 @@ with tempfile.TemporaryDirectory() as tmp:
     ui.refresh()
     assert ui.tabs.tab(0, "state") == "normal" and disabled(ui.add)
     assert len(ui.steps) == m.MAX_STEPS
+    # Fits a 1080p screen at 150 %: 720 logical px, minus taskbar and title bar.
+    root.update_idletasks()
+    assert root.winfo_reqheight() / ui.scale <= 720 - 48 - 31
     # Simple tab: Hold has no interval or jitter; mode buttons lock while running.
     ui.tabs.select(0)
     root.update()

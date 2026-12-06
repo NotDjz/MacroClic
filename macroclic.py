@@ -24,7 +24,7 @@ APP = "MacroClic"
 PRESS_TIME = 0.04          # how long a repeated press stays down (seconds)
 MIN_INTERVAL, MAX_INTERVAL = 0.05, 3600
 MAX_JITTER = 90            # percent; at 100 a wait could shrink to nothing
-MAX_STEPS = 8              # scenario steps; more wouldn't fit on screen
+MAX_STEPS = 6              # scenario steps: fits a 1080p screen at 150 %
 CONFIG = Path(os.environ.get("APPDATA", ".")) / APP / "config.json"
 
 MOUSE_NAMES = {"left": "Left click", "right": "Right click",
@@ -231,7 +231,8 @@ def take_capture(inp_id, make):
     global capture
     if inp_id != ESCAPE:
         inp = make()
-        if not valid(inp, "trigger" if capture == "trigger" else "action"):
+        if (not valid(inp, "trigger" if capture == "trigger" else "action")
+                or clashes(inp)):
             return False
         if isinstance(capture, int):
             set_step(capture, "input", inp)
@@ -239,6 +240,13 @@ def take_capture(inp_id, make):
             cfg[capture] = inp
     capture = None
     return True
+
+
+def clashes(inp):
+    """A step equal to the trigger: the scenario would send the trigger."""
+    if capture == "trigger":
+        return any(step["input"]["id"] == inp["id"] for step in cfg["steps"])
+    return isinstance(capture, int) and inp["id"] == cfg["trigger"]["id"]
 
 
 def on_mouse(button, down):
@@ -433,13 +441,13 @@ def status():
         return "error", f"Trigger unavailable: {hook_error}"
     if capture == "trigger":
         return "prompt", ("Press the key or mouse button that will start the "
-                          "macro (not left click). Esc to cancel.")
+                          "macro (not left click or a step). Esc to cancel.")
     if capture == "action":
         return "prompt", ("Press the key or mouse button the macro should "
                           "send. Esc to cancel.")
     if capture is not None:
         return "prompt", (f"Press the key or mouse button for step "
-                          f"{capture + 1}. Esc to cancel.")
+                          f"{capture + 1} (not the trigger). Esc to cancel.")
     what = "Scenario" if cfg["advanced"] else "Macro"
     if active:
         return "running", f"{what} running. {trig} to stop."
