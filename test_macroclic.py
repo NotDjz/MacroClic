@@ -107,7 +107,26 @@ with tempfile.TemporaryDirectory() as tmp:
     m.cfg.update(saved_cfg)
     m.load_config()
     assert m.cfg == saved_cfg
+    for broken in ("[1]", "{not json"):
+        m.CONFIG.write_text(broken, encoding="utf-8")
+        m.load_config()
+        assert m.cfg == saved_cfg
+    m.CONFIG.unlink()
+    m.load_config()
+    assert m.cfg == saved_cfg
 m.CONFIG = saved_path
+
+# Waits end early when the macro stops, else after the time asked.
+import time
+m.active, m.stopping = False, False
+start = time.monotonic()
+m.wait_while_active(5)
+assert time.monotonic() - start < 0.1
+m.active = True
+start = time.monotonic()
+m.wait_while_active(0.05)
+assert 0.05 <= time.monotonic() - start < 0.5
+m.active = False
 
 # Capturing a step replaces that step's input (left click allowed), swallows
 # the UP, and replaces the list instead of mutating it.
@@ -130,16 +149,19 @@ def run_worker(stop_after):
     def fake_wait(seconds):
         waits.append(seconds)
         if len(waits) == stop_after:
-            m.active, m.stopping = False, True
+            m.active = False  # trigger pressed again
 
-    real = m.send, m.wait_while_active
+    def fake_sleep(_):  # idle: now shut down
+        m.stopping = True
+
+    real = m.send, m.wait_while_active, m.time.sleep
     m.send = lambda inp, up: sent.append((inp["id"], up))
-    m.wait_while_active = fake_wait
+    m.wait_while_active, m.time.sleep = fake_wait, fake_sleep
     m.active, m.stopping = True, False
     try:
         m.worker()
     finally:
-        m.send, m.wait_while_active = real
+        m.send, m.wait_while_active, m.time.sleep = real
         m.stopping = False
     return sent, waits
 
@@ -156,11 +178,24 @@ assert waits == [P, 0.5 - P, P, 1.0 - P, P, 0.5 - P]
 assert run_worker(2)[0] == [(space["id"], False), (space["id"], True)]
 # Its own anti-detection, independent of the Simple tab's.
 m.cfg.update(random=False, steps_random=True, steps_jitter=50)
-assert len(set(run_worker(40)[1][1::2])) > 1
+assert len(set(run_worker(40)[1][1::4])) > 1
+m.cfg.update(random=True, steps_random=False)
+assert set(run_worker(40)[1][1::4]) == {0.5 - P}
 # Simple tab: the single action at its interval.
 m.cfg.update(advanced=False, action=left, hold=False, interval=1.0, random=False)
 sent, waits = run_worker(4)
 assert sent == [(left["id"], False), (left["id"], True)] * 2 and waits == [P, 1.0 - P] * 2
+m.cfg["hold"] = True
+sent, waits = run_worker(1)
+assert sent == [(left["id"], False), (left["id"], True)] and waits == [float("inf"), 1.0 - P]
+m.cfg["hold"] = False
+
+# Everything the macro may send is released, whichever tab ran.
+released = []
+real_release, m.release_if_down = m.release_if_down, lambda inp: released.append(inp["id"])
+m.release_all()
+m.release_if_down = real_release
+assert released == [left["id"], space["id"], a["id"]]
 
 # Add copies the last step, up to MAX_STEPS; remove keeps at least one.
 # Both are refused while running or capturing (a capture holds an index).
@@ -173,6 +208,9 @@ for _ in range(m.MAX_STEPS + 2):
 assert len(m.cfg["steps"]) == m.MAX_STEPS and m.cfg["steps"][-1] == {"input": space, "wait": 0.5}
 m.set_step(1, "input", a)
 m.remove_step(0)
+m.cfg["steps"] = m.cfg["steps"][:-2] + [{"input": left, "wait": 2.0}]
+m.add_step()
+assert m.cfg["steps"][-1] == {"input": left, "wait": 2.0}
 assert len(m.cfg["steps"]) == m.MAX_STEPS - 1 and m.cfg["steps"][0]["input"] is a
 for blocked in ({"active": True}, {"capture": 0}):
     vars(m).update(blocked)
@@ -195,5 +233,64 @@ assert m.status()[0] == "prompt" and "should send" in m.status()[1]
 m.capture, m.hook_error = None, "access denied"
 assert m.status() == ("error", "Trigger unavailable: access denied")
 m.hook_error = None
+
+# The window, hidden: refresh() reflects the shared state in the widgets.
+import tkinter as tk
+with tempfile.TemporaryDirectory() as tmp:
+    m.CONFIG = Path(tmp) / "config.json"
+    m.cfg.update(advanced=True, hold=False, random=False, steps_random=False,
+                 steps=[{"input": space, "wait": 0.5}])
+    root = tk.Tk()
+    root.withdraw()
+    ui = m.Ui(root)
+    disabled = lambda w: w.instate(["disabled"])
+    assert ui.tabs.index("current") == 1 and len(ui.steps) == 1
+    root.update_idletasks()
+    assert ui.trigger.width == ui.tabs.winfo_reqwidth()
+    assert ui.steps[0][0].height == round(40 * ui.scale) < ui.trigger.height
+    assert disabled(ui.steps[0][1]) and not disabled(ui.add)  # 1 step: can't remove
+    assert disabled(ui.steps_jitter[1])  # Anti-detection off: no ±%
+    m.add_step()
+    m.cfg["steps_random"] = True
+    ui.refresh()
+    assert len(ui.steps) == 2 and not disabled(ui.steps[0][1])
+    assert not disabled(ui.steps_jitter[1])
+    m.capture = 1
+    ui.refresh()
+    assert ui.steps[1][0].view == ("Press a key…", True, True) and disabled(ui.add)
+    assert ui.band.cget("text").startswith("Press the key or mouse button for step 2")
+    m.capture, m.active = None, True
+    ui.refresh()
+    assert ui.tabs.tab(0, "state") == "disabled" and ui.tabs.tab(1, "state") == "normal"
+    assert disabled(ui.add) and disabled(ui.steps[1][1]) and disabled(ui.steps_jitter[0])
+    assert ui.steps[0][0].view == ("Space", False, False)
+    assert ui.band.cget("bg") == ui.pal["accent"]
+    for _ in range(m.MAX_STEPS):
+        m.active = False
+        m.add_step()
+    ui.refresh()
+    assert ui.tabs.tab(0, "state") == "normal" and disabled(ui.add)
+    assert len(ui.steps) == m.MAX_STEPS
+    # Simple tab: Hold has no interval or jitter; mode buttons lock while running.
+    ui.tabs.select(0)
+    root.update()
+    assert m.cfg["advanced"] is False
+    m.cfg.update(hold=True, random=True)
+    ui.refresh()
+    spin, every, unit = ui.interval
+    assert disabled(spin) and disabled(ui.jitter[1]) and not disabled(ui.modes[0])
+    assert str(every.cget("foreground")) == ui.pal["dim"]
+    m.cfg["hold"], m.active = False, True
+    ui.refresh()
+    assert disabled(ui.modes[0]) and disabled(spin)
+    m.active = False
+    ui.refresh()
+    assert not disabled(spin) and not disabled(ui.jitter[1])
+    m.cfg["random"] = False
+    ui.refresh()
+    assert not disabled(spin) and disabled(ui.jitter[1])
+    root.destroy()
+    assert m.parse_steps(json.loads(m.CONFIG.read_text(encoding="utf-8"))["steps"])
+m.CONFIG = saved_path
 
 print("ok")

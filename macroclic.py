@@ -200,7 +200,7 @@ hook_error = None
 
 def handle(inp_id, down, make):
     """Called for every physical key / button event. True = swallow it."""
-    global active, capture
+    global active
     repeat = down and inp_id in held
     (held.add if down else held.discard)(inp_id)
     if inp_id in swallowed:
@@ -212,22 +212,29 @@ def handle(inp_id, down, make):
     if not down or repeat:
         return False
     if capture is not None:  # step 0 is a capture too
-        if inp_id == ESCAPE:
-            capture = None
-        else:
-            inp = make()
-            if not valid(inp, "trigger" if capture == "trigger" else "action"):
-                return False
-            if isinstance(capture, int):
-                set_step(capture, "input", inp)
-            else:
-                cfg[capture] = inp
-            capture = None
+        if not take_capture(inp_id, make):
+            return False
     elif inp_id == cfg["trigger"]["id"]:
         active = not active
     else:
         return False
     swallowed.add(inp_id)
+    return True
+
+
+def take_capture(inp_id, make):
+    """A fresh press during capture: Escape cancels, a valid input is bound.
+    False = not taken, let it through."""
+    global capture
+    if inp_id != ESCAPE:
+        inp = make()
+        if not valid(inp, "trigger" if capture == "trigger" else "action"):
+            return False
+        if isinstance(capture, int):
+            set_step(capture, "input", inp)
+        else:
+            cfg[capture] = inp
+    capture = None
     return True
 
 
@@ -576,7 +583,6 @@ class Ui:
         for child in self.rows.winfo_children():
             child.destroy()
         self.steps = [self.step_row(i, step) for i, step in enumerate(cfg["steps"])]
-        self.shown.pop("advanced", None)  # new buttons: push their state
 
     def step_row(self, i, step):
         row = ttk.Frame(self.rows)
