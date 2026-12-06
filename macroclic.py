@@ -335,9 +335,9 @@ class Keycap(tk.Canvas):
     """An input drawn as a key. Click it, or focus it and press Space or
     Enter, to rebind it."""
 
-    def __init__(self, parent, pal, scale, key_font, command):
+    def __init__(self, parent, pal, scale, key_font, command, size=(250, 52)):
         self.pal, self.scale, self.font = pal, scale, key_font
-        self.width, self.height = round(250 * scale), round(52 * scale)
+        self.width, self.height = (round(n * scale) for n in size)
         super().__init__(parent, width=self.width, height=self.height,
                          bg=pal["bg"], highlightthickness=0, takefocus=1)
         self.command = command
@@ -398,139 +398,257 @@ def start_capture(role):
         capture = role
 
 
+def editable():
+    """Steps can be added or removed: not mid-run, not while a capture holds
+    a step index (buttons can lag by one refresh)."""
+    return not active and capture is None
+
+
+def add_step():
+    if editable():
+        edit_steps(lambda s: s + [s[-1]] if len(s) < MAX_STEPS else s)
+
+
+def remove_step(i):
+    if editable():
+        edit_steps(lambda s: s[:i] + s[i + 1:] if len(s) > 1 else s)
+
+
+def status():
+    """(kind, text) for the band under the window."""
+    trig = cfg["trigger"]["name"]
+    if hook_error:
+        return "error", f"Trigger unavailable: {hook_error}"
+    if capture == "trigger":
+        return "prompt", ("Press the key or mouse button that will start the "
+                          "macro (not left click). Esc to cancel.")
+    if capture == "action":
+        return "prompt", ("Press the key or mouse button the macro should "
+                          "send. Esc to cancel.")
+    if capture is not None:
+        return "prompt", (f"Press the key or mouse button for step "
+                          f"{capture + 1}. Esc to cancel.")
+    what = "Scenario" if cfg["advanced"] else "Macro"
+    if active:
+        return "running", f"{what} running. {trig} to stop."
+    return "idle", f"{what} stopped. {trig} to start."
+
+
 def pick_family(available, *families):
     return next((f for f in families if f in available), "Segoe UI")
 
 
-def build_ui(root):
-    theme = system_theme()
-    sv_ttk.set_theme(theme)
-    pal = PALETTE[theme]
-    scale = root.winfo_fpixels("1i") / 96
-    families = set(font.families())
-    text_family = pick_family(families, "Segoe UI Variable Text")
-    key_font = (pick_family(families, "Segoe UI Variable Display Semib",
-                            "Segoe UI Semibold"), 12)
-    small = (text_family, 10)
+def bind_number(var, parse, apply):
+    def on_write(*_):
+        value = parse(var.get())
+        if value is not None:  # half-typed value: keep the previous one
+            apply(value)
+    var.trace_add("write", on_write)
 
-    body = ttk.Frame(root, padding=(22, 18, 22, 16))
-    body.pack(fill="both")
 
-    def caption(text, top):
-        ttk.Label(body, text=text, font=small, foreground=pal["dim"]).pack(
-            anchor="w", pady=(top, 6))
+def set_enabled(pal, enabled, widgets=(), labels=()):
+    for widget in widgets:
+        widget.state(["!disabled" if enabled else "disabled"])
+    for label in labels:  # sv-ttk doesn't grey disabled labels
+        label.configure(foreground=pal["fg"] if enabled else pal["dim"])
 
-    keycaps = {}
-    for key, text, top in (("trigger", "When I press", 0),
-                           ("action", "the macro sends", 14)):
-        caption(text, top)
-        keycaps[key] = Keycap(body, pal, scale, key_font,
-                              lambda k=key: start_capture(k))
-        keycaps[key].pack(anchor="w")
 
-    mode_row = ttk.Frame(body)
-    mode_row.pack(anchor="w", pady=(18, 0))
-    hold = tk.BooleanVar(value=cfg["hold"])
-    modes = []
-    for text, value, gap in (("Repeat", False, 4), ("Hold", True, 14)):
-        mode = ttk.Radiobutton(mode_row, text=text, value=value, variable=hold,
-                               style="Toggle.TButton", width=9,
-                               command=lambda: cfg.update(hold=hold.get()))
-        mode.pack(side="left", padx=(0, gap))
-        modes.append(mode)
-    every = ttk.Label(mode_row, text="every", font=small)
-    every.pack(side="left")
-    interval = tk.StringVar(value=f"{cfg['interval']:.2f}")
-    spin = ttk.Spinbox(mode_row, from_=MIN_INTERVAL, to=MAX_INTERVAL, increment=0.05,
-                       width=6, textvariable=interval, format="%.2f")
-    spin.pack(side="left", padx=6)
-    unit = ttk.Label(mode_row, text="s", font=small)
-    unit.pack(side="left")
+class Ui:
+    """The window. refresh() polls the shared globals every 100 ms: Tk isn't
+    thread-safe, so the hook thread never touches widgets."""
 
-    def bind_number(var, key, parse):
-        def on_write(*_):
-            value = parse(var.get())
-            if value is not None:  # half-typed value: keep the previous one
-                cfg[key] = value
-        var.trace_add("write", on_write)
+    def __init__(self, root):
+        self.root = root
+        theme = system_theme()
+        sv_ttk.set_theme(theme)
+        self.pal = PALETTE[theme]
+        self.scale = root.winfo_fpixels("1i") / 96
+        families = set(font.families())
+        text_family = pick_family(families, "Segoe UI Variable Text")
+        self.key_font = (pick_family(families, "Segoe UI Variable Display Semib",
+                                     "Segoe UI Semibold"), 12)
+        self.small = (text_family, 10)
+        self.shown = {}  # last state pushed to each widget group
 
-    bind_number(interval, "interval", parse_interval)
+        body = ttk.Frame(root, padding=(22, 18, 22, 16))
+        body.pack(fill="both")
+        self.caption(body, "When I press", 0)
+        self.trigger = self.keycap(body, lambda: start_capture("trigger"))
+        self.trigger.pack(anchor="w")
 
-    random_row = ttk.Frame(body)
-    random_row.pack(anchor="w", pady=(12, 0))
-    rand = tk.BooleanVar(value=cfg["random"])
-    check = ttk.Checkbutton(random_row, text="Anti-detection", variable=rand,
-                            command=lambda: cfg.update(random=rand.get()))
-    check.pack(side="left")
-    plus = ttk.Label(random_row, text="±", font=small)
-    plus.pack(side="left", padx=(14, 0))
-    jitter = tk.StringVar(value=str(cfg["jitter"]))
-    jitter_spin = ttk.Spinbox(random_row, from_=5, to=MAX_JITTER, increment=5,
-                              width=4, textvariable=jitter)
-    jitter_spin.pack(side="left", padx=6)
-    percent = ttk.Label(random_row, text="%", font=small)
-    percent.pack(side="left")
-    bind_number(jitter, "jitter", parse_jitter)
-    root.update_idletasks()  # keycaps as wide as the mode row
-    for cap in keycaps.values():
-        cap.stretch(mode_row.winfo_reqwidth())
+        self.tabs = ttk.Notebook(body)
+        self.tabs.pack(fill="x", pady=(18, 0))
+        simple = ttk.Frame(self.tabs, padding=(14, 12))
+        advanced = ttk.Frame(self.tabs, padding=(14, 12))
+        self.tabs.add(simple, text="Simple")
+        self.tabs.add(advanced, text="Advanced")
+        self.tabs.select(int(cfg["advanced"]))
+        self.tabs.bind("<<NotebookTabChanged>>", lambda _: cfg.update(
+            advanced=self.tabs.index("current") == 1))
+        self.build_simple(simple)
+        self.build_advanced(advanced)
 
-    band = tk.Label(root, anchor="w", justify="left", height=2,
-                    padx=round(22 * scale), pady=round(6 * scale),
-                    wraplength=mode_row.winfo_reqwidth(),
-                    font=(text_family, 10, "bold"))
-    band.pack(fill="x")
+        root.update_idletasks()  # keycaps as wide as what's under them
+        self.action.stretch(self.mode_row.winfo_reqwidth())
+        width = self.tabs.winfo_reqwidth()
+        self.trigger.stretch(width)
+        self.band = tk.Label(root, anchor="w", justify="left", height=2,
+                             padx=round(22 * self.scale), pady=round(6 * self.scale),
+                             wraplength=width, font=(text_family, 10, "bold"))
+        self.band.pack(fill="x")
+        self.saved = dict(cfg)
+        self.refresh()
+        if theme == "dark":
+            root.update_idletasks()
+            winput.dark_title_bar(int(root.wm_frame(), 16))
 
-    # Inputs are replaced, never mutated, so a shallow copy spots any change.
-    shown, saved = None, dict(cfg)
+    # ── building ──
+    def caption(self, parent, text, top):
+        ttk.Label(parent, text=text, font=self.small,
+                  foreground=self.pal["dim"]).pack(anchor="w", pady=(top, 6))
 
-    def refresh():
-        nonlocal shown, saved
-        if cfg != saved:  # save right away: survives logoff or a kill
-            saved = dict(cfg)
+    def keycap(self, parent, command, size=(250, 52)):
+        return Keycap(parent, self.pal, self.scale, self.key_font, command, size)
+
+    def label(self, parent, text, width=None, **pack):
+        widget = ttk.Label(parent, text=text, font=self.small, width=width)
+        widget.pack(side="left", **pack)
+        return widget
+
+    def seconds(self, parent, value, apply):
+        """"<value> s" spinbox, applied as soon as it parses."""
+        var = tk.StringVar(value=f"{value:.2f}")
+        # sv-ttk sets this font on <<ThemeChanged>> only: step rows come later.
+        spin = ttk.Spinbox(parent, from_=MIN_INTERVAL, to=MAX_INTERVAL,
+                           increment=0.05, width=6, textvariable=var, format="%.2f",
+                           font="SunValleyBodyFont")
+        spin.pack(side="left", padx=6)
+        bind_number(var, parse_interval, apply)
+        return spin, self.label(parent, "s")
+
+    def jitter_row(self, parent, rand_key, jitter_key):
+        """Anti-detection checkbox and ±% spinbox, bound to the given cfg keys."""
+        row = ttk.Frame(parent)
+        row.pack(anchor="w", pady=(12, 0))
+        rand = tk.BooleanVar(value=cfg[rand_key])
+        check = ttk.Checkbutton(row, text="Anti-detection", variable=rand,
+                                command=lambda: cfg.update({rand_key: rand.get()}))
+        check.pack(side="left")
+        plus = self.label(row, "±", padx=(14, 0))
+        var = tk.StringVar(value=str(cfg[jitter_key]))
+        spin = ttk.Spinbox(row, from_=5, to=MAX_JITTER, increment=5, width=4,
+                           textvariable=var)
+        spin.pack(side="left", padx=6)
+        bind_number(var, parse_jitter, lambda v: cfg.update({jitter_key: v}))
+        return check, spin, (plus, self.label(row, "%"))
+
+    def build_simple(self, tab):
+        self.caption(tab, "the macro sends", 0)
+        self.action = self.keycap(tab, lambda: start_capture("action"))
+        self.action.pack(anchor="w")
+        self.mode_row = row = ttk.Frame(tab)
+        row.pack(anchor="w", pady=(18, 0))
+        hold = tk.BooleanVar(value=cfg["hold"])
+        self.modes = []
+        for text, value, gap in (("Repeat", False, 4), ("Hold", True, 14)):
+            mode = ttk.Radiobutton(row, text=text, value=value, variable=hold,
+                                   style="Toggle.TButton", width=9,
+                                   command=lambda: cfg.update(hold=hold.get()))
+            mode.pack(side="left", padx=(0, gap))
+            self.modes.append(mode)
+        every = self.label(row, "every")
+        spin, unit = self.seconds(row, cfg["interval"],
+                                  lambda v: cfg.update(interval=v))
+        self.interval = (spin, every, unit)
+        self.jitter = self.jitter_row(tab, "random", "jitter")
+
+    def build_advanced(self, tab):
+        self.caption(tab, "the macro sends, in order, then starts over", 0)
+        self.rows = ttk.Frame(tab)
+        self.rows.pack(anchor="w")
+        self.build_steps()  # now, so the window is measured with them
+        self.add = ttk.Button(tab, text="+ Add step", command=add_step)
+        self.add.pack(anchor="w", pady=(4, 0))
+        self.steps_jitter = self.jitter_row(tab, "steps_random", "steps_jitter")
+
+    def build_steps(self):
+        """Rows rebuilt when the step count changes: indexes shift."""
+        for child in self.rows.winfo_children():
+            child.destroy()
+        self.steps = [self.step_row(i, step) for i, step in enumerate(cfg["steps"])]
+        self.shown.pop("advanced", None)  # new buttons: push their state
+
+    def step_row(self, i, step):
+        row = ttk.Frame(self.rows)
+        row.pack(anchor="w", pady=(0, 8))
+        self.label(row, f"{i + 1}.", width=2, padx=(0, 4))
+        cap = self.keycap(row, lambda: start_capture(i), (150, 40))
+        cap.pack(side="left")
+        self.label(row, "then wait", padx=(12, 0))
+        self.seconds(row, step["wait"], lambda v: set_step(i, "wait", v))
+        remove = ttk.Button(row, text="✕", width=2, command=lambda: remove_step(i))
+        remove.pack(side="left", padx=(10, 0))
+        return cap, remove
+
+    # ── refreshing ──
+    def changed(self, group, state):
+        """True once per new state: Tk repaints on every configure, even
+        with the same values."""
+        if self.shown.get(group) == state:
+            return False
+        self.shown[group] = state
+        return True
+
+    def refresh(self):
+        if cfg != self.saved:  # save right away: survives logoff or a kill
+            self.saved = dict(cfg)
             save_config()
-        root.after(100, refresh)
-        for key, cap in keycaps.items():
-            cap.show("Press a key or button…" if capture == key
-                     else cfg[key]["name"], capture == key, not active)
-        trig = cfg["trigger"]["name"]
-        if hook_error:
-            text, bg, fg = (f"Trigger unavailable: {hook_error}",
-                            pal["face"], pal["error"])
-        elif capture == "trigger":
-            text, bg, fg = ("Press the key or mouse button that will start "
-                            "the macro (not left click). Esc to cancel.",
-                            pal["face"], pal["fg"])
-        elif capture == "action":
-            text, bg, fg = ("Press the key or mouse button the macro should "
-                            "send. Esc to cancel.", pal["face"], pal["fg"])
-        elif active:
-            text, bg, fg = (f"Macro running. {trig} to stop.",
-                            pal["accent"], pal["on_accent"])
-        else:
-            text, bg, fg = (f"Macro stopped. {trig} to start.",
-                            pal["face"], pal["dim"])
-        off = active or cfg["hold"]
-        jitter_off = off or not cfg["random"]
-        if (text, bg, fg, active, off, jitter_off) == shown:
-            return  # Tk repaints on every configure, even with same values
-        shown = (text, bg, fg, active, off, jitter_off)
-        band.configure(text=text, bg=bg, fg=fg)
-        # Switching mode mid-hold would never release the held input.
-        for mode in modes:
-            mode.state(["disabled"] if active else ["!disabled"])
-        for disabled, widgets, labels in (
-                (off, (spin, check), (every, unit)),
-                (jitter_off, (jitter_spin,), (plus, percent))):
-            for widget in widgets:
-                widget.state(["disabled" if disabled else "!disabled"])
-            for label in labels:  # sv-ttk doesn't grey disabled labels
-                label.configure(foreground=pal["dim"] if disabled else pal["fg"])
+        self.root.after(100, self.refresh)
+        self.trigger.show(*self.cap_view("trigger", cfg["trigger"]))
+        kind, text = status()
+        if self.changed("band", (kind, text)):
+            p = self.pal
+            bg, fg = {"error": (p["face"], p["error"]), "prompt": (p["face"], p["fg"]),
+                      "running": (p["accent"], p["on_accent"]),
+                      "idle": (p["face"], p["dim"])}[kind]
+            self.band.configure(text=text, bg=bg, fg=fg)
+        if self.changed("tabs", active):
+            # Switching mode mid-run would never release a held input.
+            current = self.tabs.index("current")
+            for i in range(2):
+                self.tabs.tab(i, state="disabled" if active and i != current else "normal")
+        self.refresh_simple()
+        self.refresh_advanced()
 
-    refresh()
-    if theme == "dark":
-        root.update_idletasks()
-        winput.dark_title_bar(int(root.wm_frame(), 16))
+    def cap_view(self, role, inp, prompt="Press a key or button…"):
+        if capture == role:
+            return prompt, True, not active
+        return inp["name"], False, not active
+
+    def refresh_simple(self):
+        self.action.show(*self.cap_view("action", cfg["action"]))
+        off = active or cfg["hold"]
+        if self.changed("simple", (active, off, cfg["random"])):
+            spin, every, unit = self.interval
+            check, jitter, labels = self.jitter
+            set_enabled(self.pal, not active, self.modes)
+            set_enabled(self.pal, not off, (spin, check), (every, unit))
+            set_enabled(self.pal, not (off or not cfg["random"]), (jitter,), labels)
+
+    def refresh_advanced(self):
+        steps = cfg["steps"]
+        if len(steps) != len(self.steps):
+            self.build_steps()
+        for i, (cap, _) in enumerate(self.steps):
+            cap.show(*self.cap_view(i, steps[i]["input"], "Press a key…"))
+        free = editable()
+        if self.changed("advanced", (active, free, len(steps), cfg["steps_random"])):
+            for _, remove in self.steps:
+                set_enabled(self.pal, free and len(steps) > 1, (remove,))
+            set_enabled(self.pal, free and len(steps) < MAX_STEPS, (self.add,))
+            check, jitter, labels = self.steps_jitter
+            set_enabled(self.pal, not active, (check,))
+            set_enabled(self.pal, not active and cfg["steps_random"], (jitter,), labels)
 
 
 def main():
@@ -552,7 +670,7 @@ def main():
     root.title(APP)
     root.resizable(False, False)
     root.iconbitmap(default=resource("macroclic.ico"))
-    build_ui(root)
+    Ui(root)
 
     def close():
         shutdown()

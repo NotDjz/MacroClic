@@ -162,4 +162,38 @@ m.cfg.update(advanced=False, action=left, hold=False, interval=1.0, random=False
 sent, waits = run_worker(4)
 assert sent == [(left["id"], False), (left["id"], True)] * 2 and waits == [P, 1.0 - P] * 2
 
+# Add copies the last step, up to MAX_STEPS; remove keeps at least one.
+# Both are refused while running or capturing (a capture holds an index).
+m.active, m.capture = False, None
+m.cfg["steps"] = [{"input": space, "wait": 0.5}]
+m.remove_step(0)
+assert len(m.cfg["steps"]) == 1
+for _ in range(m.MAX_STEPS + 2):
+    m.add_step()
+assert len(m.cfg["steps"]) == m.MAX_STEPS and m.cfg["steps"][-1] == {"input": space, "wait": 0.5}
+m.set_step(1, "input", a)
+m.remove_step(0)
+assert len(m.cfg["steps"]) == m.MAX_STEPS - 1 and m.cfg["steps"][0]["input"] is a
+for blocked in ({"active": True}, {"capture": 0}):
+    vars(m).update(blocked)
+    m.add_step()
+    m.remove_step(0)
+    assert len(m.cfg["steps"]) == m.MAX_STEPS - 1
+    m.active, m.capture = False, None
+
+# Status band text.
+m.cfg.update(trigger=m.mouse_input("x1"), advanced=False)
+assert m.status() == ("idle", "Macro stopped. Mouse button 4 to start.")
+m.active = True
+assert m.status() == ("running", "Macro running. Mouse button 4 to stop.")
+m.cfg["advanced"] = True
+assert m.status() == ("running", "Scenario running. Mouse button 4 to stop.")
+m.active, m.capture = False, 2
+assert m.status() == ("prompt", "Press the key or mouse button for step 3. Esc to cancel.")
+m.capture = "action"
+assert m.status()[0] == "prompt" and "should send" in m.status()[1]
+m.capture, m.hook_error = None, "access denied"
+assert m.status() == ("error", "Trigger unavailable: access denied")
+m.hook_error = None
+
 print("ok")
